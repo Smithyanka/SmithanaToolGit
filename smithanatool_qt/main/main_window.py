@@ -27,7 +27,6 @@ from .window_state import (
     save_persisted_child_states,
 )
 
-
 class MainWindow(QMainWindow):
     TAB_SPECS = {
         "workshop": (

@@ -28,6 +28,7 @@ from smithanatool_qt.tabs.parsers.kakao.shared.utils.kakao_common import (
 )
 
 
+
 def _save_json(path: Path, data: dict) -> None:
     path.write_text(json.dumps(data, ensure_ascii=False, indent=2), encoding='utf-8-sig')
 
