@@ -9,6 +9,10 @@ from pathlib import Path
 from typing import Callable, Iterable, Optional
 
 from smithanatool_qt.tabs.parsers.kakao.shared.api.kakao_api import KakaoPageApi
+from smithanatool_qt.tabs.parsers.kakao.manhwa.platform.download import (
+    _download_binary,
+    _download_images_from_list,
+)
 from smithanatool_qt.tabs.parsers.kakao.shared.episodes.map_content import picker_rows_from_episode_map
 from smithanatool_qt.tabs.parsers.kakao.shared.runner.bootstrap import (
     KakaoSeriesRuntime,
@@ -47,6 +51,22 @@ def _build_resource_url(base_url: str, secure_url: str) -> str:
     return f"{base_url}/{secure_url.lstrip('/')}"
 
 
+def _build_inline_image_url(src_key: str) -> str:
+    src_key = str(src_key or '').strip()
+    if not src_key:
+        raise RuntimeError('Пустой imageSrcKey')
+    return f'https://dn-img-page.kakao.com/download/resource?kid={src_key}&v=1'
+
+
+def _safe_image_file_name(index: int, image_filename: str) -> str:
+    raw = safe_name(image_filename or f'image_{index:03d}.jpg')
+    stem = Path(raw).stem or f'image_{index:03d}'
+    ext = Path(raw).suffix or '.jpg'
+    if len(ext) > 10:
+        ext = '.jpg'
+    return f'{index:03d}_{stem}{ext.lower()}'
+
+
 def _get_payload_paragraphs(payload: dict) -> list[dict]:
     candidates = [
         payload.get('paragraphList'),
@@ -83,7 +103,7 @@ def _paragraph_to_text(paragraph: dict) -> str:
     line = repair_mojibake_text(line)
     line = html.unescape(line)
     line = line.replace(' ', ' ').replace('&nbsp;', ' ')
-    line = re.sub(r'[ 	]+', ' ', line)
+    line = re.sub(r'[ \t]+', ' ', line)
     return line.strip()
 
 
@@ -96,6 +116,44 @@ def flatten_text_payload(payload: dict) -> str:
             continue
         out.append(line)
     return '\n\n'.join(out).strip()
+
+
+_TEXT_BLOCK_TYPES = {'P', 'H1', 'H2', 'H3', 'H4', 'H5', 'H6', 'LI', 'BLOCKQUOTE'}
+
+
+def _iter_mixed_blocks(node: dict):
+    node_type = str(node.get('type') or '').upper()
+
+    if node_type == 'IMG':
+        image = node.get('image') or {}
+        src_key = str(image.get('imageSrcKey') or '').strip()
+        if src_key:
+            yield {
+                'kind': 'image',
+                'src_key': src_key,
+                'filename': str(image.get('imageFilename') or '').strip(),
+                'width': int(image.get('imageWidth') or 0),
+                'height': int(image.get('imageHeight') or 0),
+                'is_cover': bool(image.get('isCover')),
+            }
+        return
+
+    if node_type in _TEXT_BLOCK_TYPES:
+        text = _paragraph_to_text(node)
+        if text and text != '&nbsp;':
+            yield {'kind': 'text', 'text': text}
+        return
+
+    for child in node.get('childParagraphList') or []:
+        if isinstance(child, dict):
+            yield from _iter_mixed_blocks(child)
+
+
+def _extract_mixed_blocks(payload: dict) -> list[dict]:
+    out: list[dict] = []
+    for paragraph in _get_payload_paragraphs(payload):
+        out.extend(_iter_mixed_blocks(paragraph))
+    return out
 
 
 def _normalize_product_ids(chapters: Optional[Iterable[str]]) -> list[int]:
@@ -114,6 +172,70 @@ def _normalize_product_ids(chapters: Optional[Iterable[str]]) -> list[int]:
     return out
 
 
+def _extract_image_urls_from_viewer_data(viewer_data: dict) -> list[str]:
+    image_data = viewer_data.get('imageDownloadData') or {}
+    files = image_data.get('files') or []
+    rows = [row for row in files if isinstance(row, dict)]
+    rows.sort(key=lambda row: (int(row.get('no', 0) or 0), str(row.get('secureUrl') or '')))
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        url = str(row.get('secureUrl') or '').strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        out.append(url)
+    return out
+
+
+def _download_image_viewer_product(
+    api: KakaoNovelApi,
+    series_id: int,
+    product_id: int,
+    viewer_root: dict,
+    viewer_data: dict,
+    ready: dict,
+    series_dir: Path,
+    cache_dir: Path,
+    log: Callable[[str], None],
+    stop_flag: Optional[Callable[[], bool]] = None,
+    auto_threads: bool = True,
+    threads: int = 4,
+) -> Path:
+    item = viewer_root.get('item') or {}
+    title = item.get('title') or f'product_{product_id}'
+    safe_title = safe_name(title)
+
+    product_cache_dir = ensure_dir(cache_dir / f'product_{product_id}')
+    _save_json(product_cache_dir / 'viewer_data.json', viewer_root)
+    _save_json(product_cache_dir / 'ready_to_use.json', ready)
+
+    urls = _extract_image_urls_from_viewer_data(viewer_data)
+    if not urls:
+        raise RuntimeError(f'product_id={product_id}: imageDownloadData.files пуст')
+
+    out_dir = ensure_dir(series_dir / safe_title)
+    referer = api.viewer_url(series_id, product_id)
+    log(f'[INFO] productId={product_id}: image-viewer, страниц={len(urls)}')
+
+    saved = _download_images_from_list(
+        urls,
+        str(out_dir),
+        referer=referer,
+        cookie_raw=getattr(api, '_cookie_raw', None),
+        min_width=0,
+        log=log,
+        stop_flag=stop_flag,
+        auto_threads=auto_threads,
+        threads=threads,
+    )
+    if saved <= 0:
+        raise RuntimeError(f'product_id={product_id}: изображения не скачаны')
+
+    return out_dir
+
+
 def _download_part(api: KakaoNovelApi, ats_server_url: str, idx: int, part: dict) -> dict:
     secure_url = str(part.get('secureUrl') or '').strip()
     chapter_id = int(part.get('chapterId', 0))
@@ -125,18 +247,25 @@ def _download_part(api: KakaoNovelApi, ats_server_url: str, idx: int, part: dict
             'content_id': content_id,
             'payload': {},
             'text': '',
+            'blocks': [],
             'skipped': True,
         }
 
     full_url = _build_resource_url(ats_server_url, secure_url)
     payload = api.fetch_json(full_url)
-    text = flatten_text_payload(payload)
+    blocks = _extract_mixed_blocks(payload)
+    text = '\n\n'.join(
+        block['text']
+        for block in blocks
+        if block.get('kind') == 'text' and str(block.get('text') or '').strip()
+    ).strip()
     return {
         'idx': idx,
         'chapter_id': chapter_id,
         'content_id': content_id,
         'payload': payload,
         'text': text,
+        'blocks': blocks,
         'skipped': False,
     }
 
@@ -163,10 +292,11 @@ def _fetch_parts_parallel(
                 raise RuntimeError('[CANCEL] Остановлено пользователем.')
             result = _download_part(api, ats_server_url, idx, part)
             results.append(result)
+            img_count = sum(1 for block in result['blocks'] if block.get('kind') == 'image')
             log(
                 f"[OK] part {idx}/{len(parts)} "
                 f"(chapterId={result['chapter_id']}, contentId={result['content_id']}) "
-                f"chars={len(result['text'])}"
+                f"chars={len(result['text'])} imgs={img_count}"
             )
         return results
 
@@ -182,14 +312,73 @@ def _fetch_parts_parallel(
                 raise RuntimeError('[CANCEL] Остановлено пользователем.')
             result = future.result()
             results.append(result)
+            img_count = sum(1 for block in result['blocks'] if block.get('kind') == 'image')
             log(
                 f"[OK] part {result['idx']}/{len(parts)} "
                 f"(chapterId={result['chapter_id']}, contentId={result['content_id']}) "
-                f"chars={len(result['text'])}"
+                f"chars={len(result['text'])} imgs={img_count}"
             )
 
     results.sort(key=lambda x: x['idx'])
     return results
+
+
+def _download_inline_images(
+    image_jobs: list[dict],
+    dest_dir: Path,
+    referer: str,
+    cookie_raw: Optional[str],
+    log: Callable[[str], None],
+    stop_flag: Optional[Callable[[], bool]],
+    auto_threads: bool,
+    threads: int,
+) -> int:
+    if not image_jobs:
+        return 0
+
+    ensure_dir(dest_dir)
+    workers = min(len(image_jobs), compute_workers(auto_threads, threads))
+    log(f'[INFO] Иллюстраций к скачиванию: {len(image_jobs)}')
+    if workers > 1:
+        log(f'[INFO] Потоки для иллюстраций: {workers}')
+
+    def _task(job: dict) -> tuple[dict, bool]:
+        if stop_flag and stop_flag():
+            return job, False
+        ok, _data = _download_binary(
+            job['url'],
+            str(dest_dir / job['file_name']),
+            referer=referer,
+            cookie_raw=cookie_raw,
+            origin='https://page.kakao.com',
+        )
+        return job, ok
+
+    saved = 0
+    if workers <= 1:
+        for job in image_jobs:
+            _job, ok = _task(job)
+            if ok:
+                saved += 1
+                log(f"[SAVE] IMG {job['file_name']}")
+            else:
+                log(f"[WARN] Не скачана иллюстрация: {job['file_name']}")
+        return saved
+
+    with ThreadPoolExecutor(max_workers=workers) as executor:
+        futures = [executor.submit(_task, job) for job in image_jobs]
+        for future in as_completed(futures):
+            if stop_flag and stop_flag():
+                executor.shutdown(wait=False, cancel_futures=True)
+                raise RuntimeError('[CANCEL] Остановлено пользователем.')
+            job, ok = future.result()
+            if ok:
+                saved += 1
+                log(f"[SAVE] IMG {job['file_name']}")
+            else:
+                log(f"[WARN] Не скачана иллюстрация: {job['file_name']}")
+
+    return saved
 
 
 def _fetch_one_product_text(
@@ -211,8 +400,24 @@ def _fetch_one_product_text(
     viewer_data = viewer_root.get('viewerData') or {}
     viewer_type = viewer_data.get('__typename') or viewer_data.get('type')
 
+    if viewer_type == 'ImageViewerData':
+        return _download_image_viewer_product(
+            api=api,
+            series_id=series_id,
+            product_id=product_id,
+            viewer_root=viewer_root,
+            viewer_data=viewer_data,
+            ready=ready,
+            series_dir=series_dir,
+            cache_dir=cache_dir,
+            log=log,
+            stop_flag=stop_flag,
+            auto_threads=auto_threads,
+            threads=threads,
+        )
+
     if viewer_type != 'TextViewerData':
-        raise RuntimeError(f'product_id={product_id}: viewerData не TextViewerData, а {viewer_type!r}')
+        raise RuntimeError(f'product_id={product_id}: viewerData не поддерживается: {viewer_type!r}')
 
     ats_server_url = viewer_data.get('atsServerUrl') or ''
     meta_secure_url = viewer_data.get('metaSecureUrl') or ''
@@ -255,23 +460,64 @@ def _fetch_one_product_text(
         threads=threads,
     )
 
-    full_parts: list[str] = []
+    text_lines: list[str] = []
+    image_jobs: list[dict] = []
+    image_count = 0
+    block_order = 0
+
     for result in results:
         json_name = f"part_{result['idx']:03d}_ch{result['chapter_id']}_ct{result['content_id']}.json"
         _save_json(product_cache_dir / json_name, result['payload'])
-        text = result['text']
-        if text:
-            full_parts.append(text)
 
-    final_text = '\n\n'.join(x for x in full_parts if x.strip()).strip()
+        for block in result.get('blocks') or []:
+            block_order += 1
+            kind = block.get('kind')
+            if kind == 'text':
+                text = str(block.get('text') or '').strip()
+                if text:
+                    text_lines.append(text)
+            elif kind == 'image':
+                image_count += 1
+                file_name = _safe_image_file_name(image_count, str(block.get('filename') or ''))
+                src_key = str(block.get('src_key') or '').strip()
+                image_jobs.append(
+                    {
+                        'index': image_count,
+                        'src_key': src_key,
+                        'file_name': file_name,
+                        'url': _build_inline_image_url(src_key),
+                    }
+                )
 
+    pure_text = '\n\n'.join(x for x in text_lines if x.strip()).strip()
 
-    if not final_text:
-        raise RuntimeError(f'product_id={product_id}: итоговый текст пуст')
+    if not pure_text and not image_jobs:
+        raise RuntimeError(f'product_id={product_id}: итоговые данные пусты')
 
     out_path = series_dir / f'{safe_title}.txt'
-    out_path.write_text(final_text, encoding='utf-8-sig')
-    log(f'[SAVE] Сохранено: {out_path}')
+    out_path.write_text(pure_text, encoding='utf-8-sig')
+    log(f'[SAVE] Сохранён текст: {out_path}')
+
+    if image_jobs:
+        image_dir = ensure_dir(series_dir / f'{safe_title}_images')
+        referer = api.viewer_url(series_id, product_id)
+        saved = _download_inline_images(
+            image_jobs=image_jobs,
+            dest_dir=image_dir,
+            referer=referer,
+            cookie_raw=getattr(api, '_cookie_raw', None),
+            log=log,
+            stop_flag=stop_flag,
+            auto_threads=auto_threads,
+            threads=threads,
+        )
+        if saved <= 0:
+            log(f'[WARN] product_id={product_id}: найдены иллюстрации, но не удалось скачать ни одной')
+        else:
+            log(f'[SAVE] Иллюстраций сохранено: {saved} -> {image_dir}')
+    elif pure_text:
+        log(f'[INFO] productId={product_id}: иллюстрации не найдены')
+
     return out_path
 
 

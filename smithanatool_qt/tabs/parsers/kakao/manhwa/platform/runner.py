@@ -20,6 +20,35 @@ from smithanatool_qt.tabs.parsers.kakao.shared.runner.bootstrap import (
 from smithanatool_qt.tabs.parsers.kakao.shared.tickets.runtime import ensure_product_access
 
 
+def _extract_api_image_urls(viewer_root: dict) -> list[str]:
+    viewer_data = viewer_root.get('viewerData') or {}
+    viewer_type = viewer_data.get('__typename') or viewer_data.get('type')
+    if viewer_type != 'ImageViewerData':
+        return []
+
+    image_data = viewer_data.get('imageDownloadData') or {}
+    files = image_data.get('files') or []
+    rows = [row for row in files if isinstance(row, dict)]
+    rows.sort(key=lambda row: int(row.get('no', 0) or 0))
+
+    out: list[str] = []
+    seen: set[str] = set()
+    for row in rows:
+        url = str(row.get('secureUrl') or '').strip()
+        if not url or url in seen:
+            continue
+        seen.add(url)
+        out.append(url)
+    return out
+
+
+def _save_url_list(cache_dir: Path, label: str, urls: list[str]) -> str:
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    path = cache_dir / f'{label}_urls.json'
+    path.write_text(json.dumps(urls, ensure_ascii=False, indent=2), encoding='utf-8-sig')
+    return str(path)
+
+
 def _resolve_targets(
     *,
     all_rows: list[dict],
@@ -216,33 +245,48 @@ def run_parser(
             if not access_ok:
                 continue
 
+            urls: list[str] = []
+            urls_json_path: str | None = None
+
             try:
-                urls_json_path = _collect_dom_urls(
-                    sid,
-                    product_id,
-                    out_dir=series_dir,
-                    auth_dir=str(runtime.session_dir),
-                    log=log,
-                    stop_flag=stop_flag,
-                    episode_no=ep_no,
-                    pre_action=None,
-                    scroll_ms=int(scroll_ms),
-                    ctx=shared_ctx,
-                )
-                if urls_json_path:
+                viewer_root = runtime.api.viewer_data(sid, product_id)
+                api_urls = _extract_api_image_urls(viewer_root)
+                if api_urls:
+                    urls = api_urls
+                    urls_json_path = _save_url_list(Path(cache_dir), label, api_urls)
+                    log(f'[URLS/API] Собрано: {len(api_urls)}')
                     log(f'[OK] URLS {label}: {urls_json_path}')
             except Exception as e:
-                log(f'[WARN] URLS {label} не получены: {e}')
-                urls_json_path = None
+                log(f'[WARN] viewer_data {label} не получены: {e}')
+
+            if not urls:
+                try:
+                    urls_json_path = _collect_dom_urls(
+                        sid,
+                        product_id,
+                        out_dir=series_dir,
+                        auth_dir=str(runtime.session_dir),
+                        log=log,
+                        stop_flag=stop_flag,
+                        episode_no=ep_no,
+                        pre_action=None,
+                        scroll_ms=int(scroll_ms),
+                        ctx=shared_ctx,
+                    )
+                    if urls_json_path and Path(urls_json_path).exists():
+                        with open(urls_json_path, 'r', encoding='utf-8') as f:
+                            urls = json.load(f)
+                    if urls_json_path:
+                        log(f'[OK] URLS {label}: {urls_json_path}')
+                except Exception as e:
+                    log(f'[WARN] URLS {label} не получены: {e}')
+                    urls_json_path = None
 
             chapter_dir = str(Path(series_dir) / label)
             try:
                 if stop_flag and stop_flag():
                     raise RuntimeError('[CANCEL] Остановлено пользователем.')
-                if urls_json_path and Path(urls_json_path).exists():
-                    with open(urls_json_path, 'r', encoding='utf-8') as f:
-                        urls = json.load(f)
-
+                if urls:
                     _download_images_from_list(
                         urls,
                         chapter_dir,
@@ -258,9 +302,9 @@ def run_parser(
                     if auto_concat and auto_concat.get('enable'):
                         _auto_stitch_chapter(chapter_dir, auto_cfg=auto_concat, log=log, stop_flag=stop_flag)
                 else:
-                    log(f'[WARN] Нет DOM-URL для {label} (или файл отсутствует)')
+                    log(f'[WARN] Не удалось получить URL изображений для {label}')
             except Exception as e:
-                log(f'[WARN] Ошибка докачки DOM-URL для {label}: {e}')
+                log(f'[WARN] Ошибка скачивания изображений для {label}: {e}')
     finally:
         try:
             if shared_ctx:
