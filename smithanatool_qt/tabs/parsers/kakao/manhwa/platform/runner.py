@@ -20,7 +20,6 @@ from smithanatool_qt.tabs.parsers.kakao.shared.runner.bootstrap import (
 from smithanatool_qt.tabs.parsers.kakao.shared.tickets.runtime import ensure_product_access
 
 
-
 def _extract_api_image_urls(viewer_root: dict) -> list[str]:
     viewer_data = viewer_root.get('viewerData') or {}
     viewer_type = viewer_data.get('__typename') or viewer_data.get('type')
