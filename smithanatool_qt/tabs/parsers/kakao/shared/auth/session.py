@@ -21,7 +21,7 @@ def cookies_look_logged_in(out_dir: str) -> bool:
             "_kpwtkn", "_kawlt", "_kawltea", "_karmt", "_karmtea", "_kau", "_kadu",
             "_kpawbat_e", "_kp_collector"
         }
-        return any(n in names for n in markers)
+        return bool(names & {"_kpwtkn", "_kawlt", "_kawltea", "_kpawbat_e"})
     except Exception:
         return False
 
@@ -248,7 +248,7 @@ def ensure_browser_and_session(
             state_json = None
 
         try:
-            if state_json and _state_has_login_markers(state_json):
+            if state_json and _state_has_account_markers(state_json):
                 # Если требуется дождаться «Продолжить» — ждём тут
                 if wait_continue:
                     for __ in range(3600):  # ~12 минут, шаг 200мс
@@ -287,7 +287,7 @@ def ensure_browser_and_session(
             return False
 
     # если залогинились, но "страничных" куков ещё нет — аккуратно «догреем»
-    if state_json and _state_has_login_markers(state_json) and not _has_thick_page_cookies(state_json):
+    if state_json and _state_has_account_markers(state_json) and not _state_has_page_auth_markers(state_json):
         # короткий визит на page.kakao.com, чтобы сервер навесил host-cookies
         try:
             if page.is_closed():
@@ -309,8 +309,21 @@ def ensure_browser_and_session(
             try:
                 if page.is_closed():
                     raise RuntimeError("LOGIN_ABORTED_BY_USER")
+                try:
+                    page.evaluate("""
+                    async () => {
+                      await fetch('https://bff-page.kakao.com/api/web/initialize?path=%2Fmenu%2F10', {
+                        credentials: 'include', mode: 'cors'
+                      }).catch(() => null);
+                      await fetch('https://bff-page.kakao.com/api/gateway/api/v1/user/get_profile', {
+                        method: 'POST', credentials: 'include', mode: 'cors'
+                      }).catch(() => null);
+                    }
+                    """)
+                except Exception:
+                    pass
                 state_json = context.storage_state()
-                if _has_thick_page_cookies(state_json):
+                if _state_has_page_auth_markers(state_json):
                     break
             except Exception:
                 raise RuntimeError("LOGIN_ABORTED_BY_USER")
@@ -323,7 +336,7 @@ def ensure_browser_and_session(
     # --- конец мини-поллинга ---
     # Теперь — ОДИН РАЗ сохраняем на диск (после возвращения из on_need_login)
     try:
-        if state_json and _state_has_login_markers(state_json):
+        if state_json and _state_has_page_auth_markers(state_json):
             state_path.write_text(json.dumps(state_json, ensure_ascii=False, indent=2), encoding="utf-8")
             _log(f"[OK] Авторизация сохранена: {state_path}")
         else:
@@ -361,16 +374,23 @@ def delete_session(out_dir: str) -> bool:
     except Exception:
         return False
 
-def _state_has_login_markers(state_json: dict) -> bool:
+def _cookie_names(state_json: dict) -> set[str]:
     try:
         cookies = state_json.get("cookies", []) or []
-        names = {c.get("name") for c in cookies if isinstance(c, dict)}
-        if not names:
-            return False
-        markers = {
-            "_kpwtkn", "_kawlt", "_kawltea", "_karmt", "_karmtea", "_kau", "_kadu",
-            "_kpawbat_e", "_kp_collector"
-        }
-        return any(n in names for n in markers)
+        return {str(c.get("name") or "") for c in cookies if isinstance(c, dict) and c.get("name")}
     except Exception:
-        return False
+        return set()
+
+
+def _state_has_account_markers(state_json: dict) -> bool:
+    names = _cookie_names(state_json)
+    return bool(names & {"_kau", "_kadu", "_kaslt", "_karmt", "_karmtea"})
+
+
+def _state_has_page_auth_markers(state_json: dict) -> bool:
+    names = _cookie_names(state_json)
+    return bool(names & {"_kpwtkn", "_kawlt", "_kawltea", "_kpawbat_e"})
+
+
+def _state_has_login_markers(state_json: dict) -> bool:
+    return _state_has_page_auth_markers(state_json)

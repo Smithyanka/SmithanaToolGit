@@ -38,6 +38,27 @@ def apply_raw_cookie(session: requests.Session, raw_cookie: Optional[str], domai
             pass
 
 
+def apply_storage_state_cookies(session: requests.Session, state_json: Optional[dict]) -> None:
+    if not isinstance(state_json, dict):
+        return
+    cookies = state_json.get('cookies') or []
+    if not isinstance(cookies, list):
+        return
+    for cookie in cookies:
+        if not isinstance(cookie, dict):
+            continue
+        name = str(cookie.get('name') or '').strip()
+        value = cookie.get('value')
+        domain = str(cookie.get('domain') or '').strip()
+        path = str(cookie.get('path') or '/').strip() or '/'
+        if not name or value is None or not domain:
+            continue
+        try:
+            session.cookies.set(name, str(value), domain=domain, path=path)
+        except Exception:
+            pass
+
+
 def compute_workers(auto_threads: bool, threads: int) -> int:
     if auto_threads:
         return max(2, min(32, (os.cpu_count() or 4) // 2 or 2))

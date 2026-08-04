@@ -17,16 +17,24 @@ from smithanatool_qt.tabs.parsers.kakao.shared.runner.bootstrap import (
     load_episode_rows,
     prepare_series_runtime,
 )
+from smithanatool_qt.tabs.parsers.kakao.shared.api.kakao_api import is_kakao_auth_error
 from smithanatool_qt.tabs.parsers.kakao.shared.tickets.runtime import ensure_product_access
 
 
+def _viewer_data_payload(viewer_root: dict) -> dict:
+    if not isinstance(viewer_root, dict):
+        return {}
+    data = viewer_root.get('viewerData') or viewer_root.get('viewer_data') or {}
+    return data if isinstance(data, dict) else {}
+
+
 def _extract_api_image_urls(viewer_root: dict) -> list[str]:
-    viewer_data = viewer_root.get('viewerData') or {}
+    viewer_data = _viewer_data_payload(viewer_root)
     viewer_type = viewer_data.get('__typename') or viewer_data.get('type')
     if viewer_type != 'ImageViewerData':
         return []
 
-    image_data = viewer_data.get('imageDownloadData') or {}
+    image_data = viewer_data.get('imageDownloadData') or viewer_data.get('image_download_data') or {}
     files = image_data.get('files') or []
     rows = [row for row in files if isinstance(row, dict)]
     rows.sort(key=lambda row: int(row.get('no', 0) or 0))
@@ -34,7 +42,7 @@ def _extract_api_image_urls(viewer_root: dict) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for row in rows:
-        url = str(row.get('secureUrl') or '').strip()
+        url = str(row.get('secureUrl') or row.get('secure_url') or '').strip()
         if not url or url in seen:
             continue
         seen.add(url)
@@ -200,7 +208,41 @@ def run_parser(
     shared_ctx = None
 
     state_path = runtime.session_dir / 'kakao_auth.json'
-    state_path_str = str(state_path) if state_path.exists() else None
+
+    def _state_path_str() -> str | None:
+        return str(state_path) if state_path.exists() else None
+
+    def _new_shared_context():
+        ctx_kwargs = dict(
+            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123 Safari/537.36',
+            viewport={'width': 1280, 'height': 860},
+            locale='ko-KR',
+            timezone_id='Asia/Seoul',
+        )
+        state_path_str = _state_path_str()
+        if state_path_str:
+            ctx_kwargs['storage_state'] = state_path_str
+        log(f"[DEBUG] Storage state path: {state_path_str or '(нет файла)'}")
+        return browser.new_context(**ctx_kwargs)
+
+    def _reauthenticate_runtime() -> KakaoSeriesRuntime:
+        nonlocal state_path
+        try:
+            if state_path.exists():
+                state_path.unlink()
+                log(f'[WARN] Удалена устаревшая сессия Kakao: {state_path}')
+        except Exception as e:
+            log(f'[WARN] Не удалось удалить устаревшую сессию Kakao: {e}')
+        refreshed = prepare_series_runtime(
+            title_id=title_id,
+            out_dir=out_dir,
+            on_log=log,
+            on_need_login=on_need_login,
+            stop_flag=stop_flag,
+            wait_continue=wait_continue,
+        )
+        state_path = refreshed.session_dir / 'kakao_auth.json'
+        return refreshed
 
     try:
         pw = sync_playwright().start()
@@ -209,17 +251,7 @@ def run_parser(
         except Exception:
             browser = pw.chromium.launch(headless=True)
 
-        ctx_kwargs = dict(
-            user_agent='Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/123 Safari/537.36',
-            viewport={'width': 1280, 'height': 860},
-            locale='ko-KR',
-            timezone_id='Asia/Seoul',
-        )
-        if state_path_str:
-            ctx_kwargs['storage_state'] = state_path_str
-
-        log(f"[DEBUG] Storage state path: {state_path_str or '(нет файла)'}")
-        shared_ctx = browser.new_context(**ctx_kwargs)
+        shared_ctx = _new_shared_context()
 
         for i, pid in enumerate(targets, 1):
             if stop_flag and stop_flag():
@@ -232,16 +264,32 @@ def run_parser(
             label = f'{ep_no:03d}' if isinstance(ep_no, int) else f'id_{pid}'
             product_id = int(pid)
 
-            access_ok, _ = ensure_product_access(
-                api=runtime.api,
-                series_id=sid,
-                product_id=product_id,
-                parser_kind='manhwa',
-                log=log,
-                stop_flag=stop_flag,
-                chapter_label=label,
-                on_choose_action=on_choose_ticket_action,
-            )
+            for access_attempt in range(2):
+                try:
+                    access_ok, _ = ensure_product_access(
+                        api=runtime.api,
+                        series_id=sid,
+                        product_id=product_id,
+                        parser_kind='manhwa',
+                        log=log,
+                        stop_flag=stop_flag,
+                        chapter_label=label,
+                        on_choose_action=on_choose_ticket_action,
+                    )
+                    break
+                except Exception as e:
+                    if access_attempt == 0 and is_kakao_auth_error(e):
+                        log('[WARN] Kakao не принял сохраненную авторизацию. Нужно войти заново.')
+                        runtime = _reauthenticate_runtime()
+                        sid = runtime.series_id
+                        if shared_ctx:
+                            try:
+                                shared_ctx.close()
+                            except Exception:
+                                pass
+                        shared_ctx = _new_shared_context()
+                        continue
+                    raise
             if not access_ok:
                 continue
 

@@ -8,7 +8,7 @@ from concurrent.futures import ThreadPoolExecutor, as_completed
 from pathlib import Path
 from typing import Callable, Iterable, Optional
 
-from smithanatool_qt.tabs.parsers.kakao.shared.api.kakao_api import KakaoPageApi
+from smithanatool_qt.tabs.parsers.kakao.shared.api.kakao_api import KakaoPageApi, is_kakao_auth_error
 from smithanatool_qt.tabs.parsers.kakao.manhwa.platform.download import (
     _download_binary,
     _download_images_from_list,
@@ -78,6 +78,30 @@ def _get_payload_paragraphs(payload: dict) -> list[dict]:
         if isinstance(paragraphs, list):
             return [p for p in paragraphs if isinstance(p, dict)]
     return []
+
+
+def _viewer_data_payload(viewer_root: dict) -> dict:
+    if not isinstance(viewer_root, dict):
+        return {}
+    data = viewer_root.get('viewerData') or viewer_root.get('viewer_data') or {}
+    return data if isinstance(data, dict) else {}
+
+
+def _viewer_data_type(viewer_data: dict) -> str:
+    explicit_type = str(viewer_data.get('__typename') or viewer_data.get('type') or '').strip()
+    if explicit_type:
+        return explicit_type
+
+    image_data = viewer_data.get('imageDownloadData') or viewer_data.get('image_download_data') or {}
+    if isinstance(image_data, dict) and isinstance(image_data.get('files'), list):
+        return 'ImageViewerData'
+
+    contents = viewer_data.get('contentsList') or viewer_data.get('contents_list')
+    ats_server_url = viewer_data.get('atsServerUrl') or viewer_data.get('ats_server_url')
+    if ats_server_url and isinstance(contents, list):
+        return 'TextViewerData'
+
+    return ''
 
 
 def _extract_inline_text(node: dict) -> list[str]:
@@ -173,7 +197,7 @@ def _normalize_product_ids(chapters: Optional[Iterable[str]]) -> list[int]:
 
 
 def _extract_image_urls_from_viewer_data(viewer_data: dict) -> list[str]:
-    image_data = viewer_data.get('imageDownloadData') or {}
+    image_data = viewer_data.get('imageDownloadData') or viewer_data.get('image_download_data') or {}
     files = image_data.get('files') or []
     rows = [row for row in files if isinstance(row, dict)]
     rows.sort(key=lambda row: (int(row.get('no', 0) or 0), str(row.get('secureUrl') or '')))
@@ -181,7 +205,7 @@ def _extract_image_urls_from_viewer_data(viewer_data: dict) -> list[str]:
     out: list[str] = []
     seen: set[str] = set()
     for row in rows:
-        url = str(row.get('secureUrl') or '').strip()
+        url = str(row.get('secureUrl') or row.get('secure_url') or '').strip()
         if not url or url in seen:
             continue
         seen.add(url)
@@ -237,9 +261,9 @@ def _download_image_viewer_product(
 
 
 def _download_part(api: KakaoNovelApi, ats_server_url: str, idx: int, part: dict) -> dict:
-    secure_url = str(part.get('secureUrl') or '').strip()
-    chapter_id = int(part.get('chapterId', 0))
-    content_id = int(part.get('contentId', 0))
+    secure_url = str(part.get('secureUrl') or part.get('secure_url') or '').strip()
+    chapter_id = int(part.get('chapterId') or part.get('chapter_id') or 0)
+    content_id = int(part.get('contentId') or part.get('content_id') or 0)
     if not secure_url:
         return {
             'idx': idx,
@@ -397,8 +421,8 @@ def _fetch_one_product_text(
 
     ready = api.ready_to_use_ticket(series_id, product_id)
     viewer_root = api.viewer_data(series_id, product_id)
-    viewer_data = viewer_root.get('viewerData') or {}
-    viewer_type = viewer_data.get('__typename') or viewer_data.get('type')
+    viewer_data = _viewer_data_payload(viewer_root)
+    viewer_type = _viewer_data_type(viewer_data)
 
     if viewer_type == 'ImageViewerData':
         return _download_image_viewer_product(
@@ -419,9 +443,9 @@ def _fetch_one_product_text(
     if viewer_type != 'TextViewerData':
         raise RuntimeError(f'product_id={product_id}: viewerData не поддерживается: {viewer_type!r}')
 
-    ats_server_url = viewer_data.get('atsServerUrl') or ''
-    meta_secure_url = viewer_data.get('metaSecureUrl') or ''
-    contents = viewer_data.get('contentsList') or []
+    ats_server_url = viewer_data.get('atsServerUrl') or viewer_data.get('ats_server_url') or ''
+    meta_secure_url = viewer_data.get('metaSecureUrl') or viewer_data.get('meta_secure_url') or ''
+    contents = viewer_data.get('contentsList') or viewer_data.get('contents_list') or []
 
     if not ats_server_url:
         raise RuntimeError(f'product_id={product_id}: пустой atsServerUrl')
@@ -585,6 +609,23 @@ def run_novel_parser(
     if not product_ids:
         raise RuntimeError('Не переданы product_id для скачивания.')
 
+    def _reauthenticate_runtime() -> KakaoSeriesRuntime:
+        state_path = runtime.session_dir / 'kakao_auth.json'
+        try:
+            if state_path.exists():
+                state_path.unlink()
+                log(f'[WARN] Удалена устаревшая сессия Kakao: {state_path}')
+        except Exception as e:
+            log(f'[WARN] Не удалось удалить устаревшую сессию Kakao: {e}')
+        return prepare_series_runtime(
+            title_id=title_id,
+            out_dir=out_dir,
+            on_log=log,
+            on_need_login=on_need_login,
+            stop_flag=stop_flag,
+            wait_continue=wait_continue,
+        )
+
     log(f'[INFO] series_id={runtime.series_id}')
     log(f'[INFO] product_ids={product_ids}')
 
@@ -598,16 +639,25 @@ def run_novel_parser(
 
             url = f'https://page.kakao.com/viewer?product_id={product_id}&series_id={runtime.series_id}'
             log(f'[OPEN] {url}')
-            access_ok, _ = ensure_product_access(
-                api=runtime.api,
-                series_id=runtime.series_id,
-                product_id=product_id,
-                parser_kind='novel',
-                log=log,
-                stop_flag=stop_flag,
-                chapter_label=f'product_{product_id}',
-                on_choose_action=on_choose_ticket_action,
-            )
+            for access_attempt in range(2):
+                try:
+                    access_ok, _ = ensure_product_access(
+                        api=runtime.api,
+                        series_id=runtime.series_id,
+                        product_id=product_id,
+                        parser_kind='novel',
+                        log=log,
+                        stop_flag=stop_flag,
+                        chapter_label=f'product_{product_id}',
+                        on_choose_action=on_choose_ticket_action,
+                    )
+                    break
+                except Exception as e:
+                    if access_attempt == 0 and is_kakao_auth_error(e):
+                        log('[WARN] Kakao не принял сохраненную авторизацию. Нужно войти заново.')
+                        runtime = _reauthenticate_runtime()
+                        continue
+                    raise
             if not access_ok:
                 continue
 

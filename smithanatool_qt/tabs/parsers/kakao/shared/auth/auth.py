@@ -19,9 +19,8 @@ def _build_cookie_from_storage_state(state_json: dict, log=None) -> Optional[str
 def _has_login_markers(state_json: dict) -> bool:
     try:
         names = {c.get("name") for c in state_json.get("cookies", []) if isinstance(c, dict)}
-        return bool(names and any(n in names for n in {
-            "_kpwtkn","_kawlt","_kawltea","_karmt","_karmtea","_kau","_kadu","_kpawbat_e","_kp_collector"
-        }))
+        page_markers = {"_kpwtkn", "_kawlt", "_kawltea", "_kpawbat_e"}
+        return bool(names and (names & page_markers))
     except Exception:
         return False
 
@@ -37,8 +36,13 @@ def _load_cookie_raw_from_session(out_dir: str, on_need_login=None,
             data = json.loads(Path(state_path).read_text(encoding="utf-8", errors="ignore"))
             cookie = _build_cookie_from_storage_state(data, log=log)
             if cookie and _has_login_markers(data):
-                if log: log("[OK] Найдена сохранённая сессия. Повторный вход не требуется.")
+                if log: log("[OK] Найдена полноценная сессия KakaoPage. Повторный вход не требуется.")
                 return cookie, False, False
+            try:
+                Path(state_path).unlink()
+                if log: log("[WARN] Сохраненная сессия Kakao неполная. Требуется повторный вход.")
+            except Exception:
+                pass
 
         if ensure_browser_and_session is None:
             return None, False, False

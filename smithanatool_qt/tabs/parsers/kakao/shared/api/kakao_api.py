@@ -8,7 +8,7 @@ from urllib.parse import urlencode
 
 import requests
 
-from smithanatool_qt.tabs.parsers.kakao.shared.utils.kakao_common import apply_raw_cookie, parse_json_response
+from smithanatool_qt.tabs.parsers.kakao.shared.utils.kakao_common import apply_raw_cookie, apply_storage_state_cookies, parse_json_response
 
 CONTENT_PRODUCT_LIST_URL = 'https://bff-page.kakao.com/api/gateway/api/v2/content/product/list'
 VIEWER_DATA_URL = 'https://bff-page.kakao.com/api/gateway/api/v1/viewer/data'
@@ -19,16 +19,33 @@ TICKET_USE_URL = 'https://bff-page.kakao.com/api/gateway/api/v1/ticket/use'
 OPEN_PAGE_URL = 'https://bff-page.kakao.com/api/gateway/api/v5/inven/open_page'
 
 
+def is_kakao_auth_error(error: BaseException | str) -> bool:
+    text = str(error or '').lower()
+    return any(
+        marker in text
+        for marker in (
+            '권한 인증 실패',
+            'authorization failed',
+            'authentication failed',
+            'auth failed',
+            'unauthorized',
+            'forbidden',
+        )
+    )
+
+
 class KakaoPageApi:
     def __init__(
         self,
         cookie_raw: Optional[str] = None,
+        storage_state: Optional[dict] = None,
         user_agent: Optional[str] = None,
         lang_cookie: str = 'ko',
         log: Optional[Callable[[str], None]] = None,
     ):
         self.log = log or (lambda *_: None)
         self._cookie_raw = cookie_raw
+        self._storage_state = storage_state if isinstance(storage_state, dict) else None
         self._lang_cookie = lang_cookie
         self._thread_local = threading.local()
         self._headers = {
@@ -45,7 +62,10 @@ class KakaoPageApi:
 
     def _make_session(self) -> requests.Session:
         session = requests.Session()
-        apply_raw_cookie(session, self._cookie_raw)
+        if self._storage_state:
+            apply_storage_state_cookies(session, self._storage_state)
+        else:
+            apply_raw_cookie(session, self._cookie_raw)
         if self._lang_cookie:
             try:
                 session.cookies.set('kd_lang', self._lang_cookie, domain='.kakao.com')

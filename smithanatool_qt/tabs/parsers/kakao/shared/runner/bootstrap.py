@@ -1,5 +1,7 @@
 from __future__ import annotations
 
+import json
+
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Callable, Optional
@@ -17,6 +19,7 @@ class KakaoSeriesRuntime:
     series_dir: Path
     cache_dir: Path
     cookie_raw: str
+    storage_state: dict | None
     api: KakaoPageApi
 
 
@@ -68,13 +71,23 @@ def prepare_series_runtime(
         except Exception:
             pass
 
+    storage_state = None
+    state_path = session_dir / 'kakao_auth.json'
+    try:
+        if state_path.exists():
+            storage_state = json.loads(state_path.read_text(encoding='utf-8', errors='ignore'))
+    except Exception as e:
+        log(f'[WARN] Не удалось прочитать сохраненную сессию Kakao: {e}')
+        storage_state = None
+
     runtime = KakaoSeriesRuntime(
         series_id=series_id,
         session_dir=session_dir,
         series_dir=series_dir,
         cache_dir=cache_dir,
         cookie_raw=cookie_raw,
-        api=KakaoPageApi(cookie_raw=cookie_raw, log=log),
+        storage_state=storage_state,
+        api=KakaoPageApi(cookie_raw=cookie_raw, storage_state=storage_state, log=log),
     )
 
     if auth_only:
